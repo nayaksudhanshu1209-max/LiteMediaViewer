@@ -54,15 +54,35 @@ jobs:
           7z x $archivePath -othird_party/mpv -y | Out-Null
           Remove-Item $archivePath -Force
 
-          # Generate MSVC import library (mpv.lib) from mpv.def if not already present
-          $mpvLib = Get-ChildItem -Path third_party/mpv -Filter "mpv.lib" -Recurse | Select-Object -First 1
+          # Locate or generate MSVC import library (mpv.lib)
+          $mpvLib = Get-ChildItem -Path third_party/mpv -Filter "*mpv*.lib" -Recurse | Select-Object -First 1
           if (-not $mpvLib) {
-            $mpvDef = Get-ChildItem -Path third_party/mpv -Filter "mpv.def" -Recurse | Select-Object -First 1
-            if (-not $mpvDef) {
-              throw "Neither mpv.lib nor mpv.def found in extracted libmpv archive."
+            $mpvDef = Get-ChildItem -Path third_party/mpv -Filter "*mpv*.def" -Recurse | Select-Object -First 1
+            if ($mpvDef) {
+              Write-Host "Generating third_party/mpv/mpv.lib from $($mpvDef.FullName)..."
+              lib /def:"$($mpvDef.FullName)" /out:"third_party/mpv/mpv.lib" /machine:x64
+            } else {
+              $dll = Get-ChildItem -Path third_party/mpv -Filter "libmpv-2.dll" -Recurse | Select-Object -First 1
+              if (-not $dll) {
+                throw "libmpv-2.dll not found in extracted archive."
+              }
+              Write-Host "Generating mpv.def from $($dll.FullName) via dumpbin..."
+              $exports = dumpbin /exports "$($dll.FullName)" | ForEach-Object {
+                if ($_ -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z0-9_@?$]+)') {
+                  "  $($Matches[1])"
+                }
+              }
+              if (-not $exports) {
+                throw "Failed to extract exports from libmpv-2.dll."
+              }
+              $defPath = "third_party/mpv/mpv.def"
+              @("LIBRARY libmpv-2.dll", "EXPORTS") + $exports | Set-Content -Path $defPath -Encoding ASCII
+              lib /def:"$defPath" /out:"third_party/mpv/mpv.lib" /machine:x64
             }
-            Write-Host "Generating third_party/mpv/mpv.lib from $($mpvDef.FullName)..."
-            lib /def:"$($mpvDef.FullName)" /out:"third_party/mpv/mpv.lib" /machine:x64
+          }
+
+          if (-not (Test-Path "third_party/mpv/mpv.lib") -and -not $mpvLib) {
+            throw "Failed to produce mpv.lib."
           }
 
           Get-ChildItem -Path third_party/mpv -Recurse | Select-Object FullName
