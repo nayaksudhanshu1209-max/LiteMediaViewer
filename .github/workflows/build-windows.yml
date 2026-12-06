@@ -1,0 +1,102 @@
+name: Build LiteMediaViewer (Windows x64)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+  release:
+    types: [ published ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify Build Tools (CMake, Ninja, 7z)
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+          7z | Select-Object -First 3
+
+      - name: Download Latest Baseline x86_64 libmpv Dev Package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path third_party/mpv | Out-Null
+
+          # Select non-v3 (baseline x86_64) mpv-dev archive so older Celeron/Pentium CPUs work without AVX2
+          $assetsJson = gh release view --repo shinchiro/mpv-winbuild-cmake --json assets
+          $assets = ($assetsJson | ConvertFrom-Json).assets
+          $target = $assets | Where-Object {
+            $_.name -match '^mpv-dev-x86_64-\d+.*\.7z$' -and $_.name -notmatch 'v3'
+          } | Select-Object -First 1
+
+          if (-not $target) {
+            throw "Could not locate baseline mpv-dev-x86_64-*.7z asset in shinchiro/mpv-winbuild-cmake."
+          }
+
+          Write-Host "Downloading $($target.name)..."
+          gh release download --repo shinchiro/mpv-winbuild-cmake --pattern $target.name --dir third_party/mpv
+          $archivePath = Join-Path "third_party/mpv" $target.name
+          7z x $archivePath -othird_party/mpv -y | Out-Null
+          Remove-Item $archivePath -Force
+
+          # Generate MSVC import library (mpv.lib) from mpv.def if not already present
+          $mpvLib = Get-ChildItem -Path third_party/mpv -Filter "mpv.lib" -Recurse | Select-Object -First 1
+          if (-not $mpvLib) {
+            $mpvDef = Get-ChildItem -Path third_party/mpv -Filter "mpv.def" -Recurse | Select-Object -First 1
+            if (-not $mpvDef) {
+              throw "Neither mpv.lib nor mpv.def found in extracted libmpv archive."
+            }
+            Write-Host "Generating third_party/mpv/mpv.lib from $($mpvDef.FullName)..."
+            lib /def:"$($mpvDef.FullName)" /out:"third_party/mpv/mpv.lib" /machine:x64
+          }
+
+          Get-ChildItem -Path third_party/mpv -Recurse | Select-Object FullName
+
+      - name: Configure CMake (MSVC x64 Baseline)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DMPV_ROOT="${{ github.workspace }}/third_party/mpv"
+
+      - name: Build LiteMediaViewer
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Stage Portable Distribution
+        shell: pwsh
+        run: |
+          $dist = "dist/LiteMediaViewer-win64"
+          New-Item -ItemType Directory -Force -Path "$dist/portable_config/watch_later" | Out-Null
+
+          Copy-Item "build/LiteMediaViewer.exe" "$dist/" -Force
+
+          $dll = Get-ChildItem -Path "third_party/mpv" -Filter "libmpv-2.dll" -Recurse | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found." }
+          Copy-Item $dll.FullName "$dist/libmpv-2.dll" -Force
+
+          Copy-Item "config/mpv.conf" "$dist/portable_config/mpv.conf" -Force
+          Copy-Item "config/README-offline.txt" "$dist/README-offline.txt" -Force
+
+      - name: Upload Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteMediaViewer-windows-x64-portable
+          path: dist/LiteMediaViewer-win64/
+          if-no-files-found: error
